@@ -395,13 +395,17 @@ describe('shipped example config', () => {
     );
 
     expect(config.default_driver).toBe('claude');
-    expect(Object.keys(config.drivers).sort()).toEqual(['claude', 'codex']);
+    expect(Object.keys(config.drivers).sort()).toEqual(['claude', 'codex', 'dsh']);
     expect(resolveRoleDriver(config, 'reviewer').driver_id).toBe('codex');
     expect(resolveRoleDriver(config, 'proposer').driver_id).toBe('claude');
     // 示例必须示范到字段粒度：删掉这里任何一个字段，都应先在测试里红。
     expect(config.drivers['codex']?.billing?.source).toBe('codex_jsonl');
     expect(config.drivers['claude']?.credentials?.env).toEqual(['ANTHROPIC_API_KEY']);
     expect(config.drivers['codex']?.limitations?.length).toBeGreaterThan(0);
+    // DSH 的示例要示范两个跨仓约定：计费腿名字与 ACP 能力声明。
+    expect(config.drivers['dsh']?.billing?.source).toBe('dsh_session_jsonl');
+    expect(config.drivers['dsh']?.capabilities?.supports_acp_extension).toBe(false);
+    expect(config.drivers['dsh']?.limitations?.length).toBeGreaterThan(0);
   });
 
   it('is not picked up as a live config', () => {

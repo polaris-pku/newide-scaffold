@@ -33,6 +33,12 @@ my-session.json
 .agent/drivers.detected.local.yaml
 .agent/drivers.detected.local.yaml.lock/
 
+# 本机 driver 现场覆盖（绝对路径、临时 state root、本机凭据装配）。
+# 档案文件本身是「本机装了什么」的描述，和自动发现层一样不入仓；
+# 要进仓的默认值写 .agent/drivers.yaml 或 .agent/drivers.example.yaml。
+.agent/drivers.local.yaml
+.agent/drivers.ui.local.yaml
+
 # 本地评测/复现产物，不入仓
 evalResult/
 

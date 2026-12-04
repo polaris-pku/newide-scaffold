@@ -18,16 +18,22 @@ import { promises as fs } from 'node:fs';
 import {
   collectClaudeSessionUsage,
   collectCodexSessionUsage,
+  collectDshSessionUsage,
   isPopulatedRunTokenUsage,
   mergeTokenUsageSummaries,
   type CollectCodexSessionUsage,
+  type CollectDshSessionUsage,
   type RunTokenUsageSummary,
 } from '../telemetry';
 
 export type CollectClaudeSessionUsage = typeof collectClaudeSessionUsage;
 
-/** 已经并过的 driver 计费腿；任一存在即视为本 run 的 driver 计费已入账。 */
-const DRIVER_BILLED_SOURCES = ['claude_session_jsonl', 'codex_jsonl'] as const;
+/**
+ * 已经并过的 driver 计费腿；任一存在即视为本 run 的 driver 计费已入账。
+ *
+ * 顺序也是 `driver_billed_usage` 单腿展示的优先级：Claude → Codex → DSH。
+ */
+const DRIVER_BILLED_SOURCES = ['claude_session_jsonl', 'codex_jsonl', 'dsh_session_jsonl'] as const;
 
 /** `driver_billed_usage.source` 的兜底名（两条腿都没数据时仍按历史名报）。 */
 const FALLBACK_DRIVER_SOURCE = 'claude_session_jsonl';
@@ -53,11 +59,17 @@ export interface BilledTokenUsageMergeResult {
 }
 
 /**
- * 读回 `summary.json`，把 Claude Code session JSONL 里的计费 token 并进 `token_usage`，
+ * 读回 `summary.json`，把 driver 会话日志里的计费 token 并进 `token_usage`，
  * **并把这次的结果写回 `summary.json` 的 `driver_billed_merge` 块**。
  *
+ * 三条 driver 腿各自独立尝试：Claude Code（`~/.claude/projects` 下的会话 JSONL）、
+ * Codex（`$CODEX_HOME/sessions` 下的 rollout JSONL）、DeepSeek Harness
+ * （`$DSH_HOME/sessions/<encoded-cwd>/<sessionId>/session.<version>.jsonl[.zstd]`）。
+ * 只有匹配到的会话才会出数，
+ * 所以一个 driver 的 run 不会被另一条腿的会话污染；单条腿抛错不拖累其它腿。
+ *
  * 为什么结果必须落盘：driver 侧计费是几条口径里最大的一条，而它能不能进账取决于
- * worktree 路径、`~/.claude` 下的 session 目录、jsonl 有没有写全——全是外部条件。在这之前
+ * worktree 路径、各家的 session 目录、jsonl 有没有写全——全是外部条件。在这之前
  * 「这次 run 没有 driver 腿」与「刮取被跳过/失败」在产物上**长得一模一样**：返回值被调用方
  * 丢掉（`run-terminal-output-writer.ts` 的 `finalize`），`summary.json` 里也没有任何痕迹。
  * 于是账面上少掉的那部分 token 无从审计，只剩一个「这个 run 没用量」的结论。现在每种结局
@@ -73,6 +85,7 @@ export async function mergeBilledTokenUsage(
   summaryPath: string,
   collect: CollectClaudeSessionUsage = collectClaudeSessionUsage,
   collectCodex: CollectCodexSessionUsage = collectCodexSessionUsage,
+  collectDsh: CollectDshSessionUsage = collectDshSessionUsage,
 ): Promise<BilledTokenUsageMergeResult> {
   let raw: Record<string, unknown>;
   try {
@@ -85,7 +98,7 @@ export async function mergeBilledTokenUsage(
 
   const existing = isPopulatedRunTokenUsage(raw.token_usage) ? raw.token_usage : undefined;
   const before = existing?.total_tokens ?? 0;
-  const outcome = await resolveBilledMerge({ raw, existing, before, collect, collectCodex });
+  const outcome = await resolveBilledMerge({ raw, existing, before, collect, collectCodex, collectDsh });
   // 状态与 token 数字**同一次写入**：分两次写会出现「数字更新了但状态还是旧的」那种半更新。
   raw.driver_billed_merge = outcome.result;
   if (outcome.merged) {
@@ -109,8 +122,9 @@ async function resolveBilledMerge(input: {
   before: number;
   collect: CollectClaudeSessionUsage;
   collectCodex: CollectCodexSessionUsage;
+  collectDsh: CollectDshSessionUsage;
 }): Promise<{ result: BilledTokenUsageMergeResult; merged?: RunTokenUsageSummary }> {
-  const { raw, existing, before, collect, collectCodex } = input;
+  const { raw, existing, before, collect, collectCodex, collectDsh } = input;
   const noChange = (status: BilledTokenUsageMergeStatus): BilledTokenUsageMergeResult => ({
     status,
     total_tokens_before: before,
@@ -118,7 +132,7 @@ async function resolveBilledMerge(input: {
   });
 
   // 幂等：driver 那一腿并过就不再并。`mergeTokenUsageSummaries` 是求和，收尾路径若重入，
-  // 同一批 token 会被数两遍。两条 driver 腿（Claude / Codex）任一存在都算已并过。
+  // 同一批 token 会被数两遍。三条 driver 腿（Claude / Codex / DSH）任一存在都算已并过。
   if (existing !== undefined && DRIVER_BILLED_SOURCES.some((name) => existing.sources.includes(name))) {
     return { result: noChange('already_merged') };
   }
@@ -132,11 +146,11 @@ async function resolveBilledMerge(input: {
     ...(sessionId ? { sessionId } : {}),
     ...(sessionIds.length > 0 ? { sessionIds } : {}),
   };
-  // 哪个 driver 写的会话由档案决定；这里对两条腿都尝试，只有匹配到的会话才会出数，
-  // 所以 Claude run 不会被 Codex 的会话污染，反之亦然。单条腿抛错不拖累另一条。
+  // 哪个 driver 写的会话由档案决定；这里对三条腿都尝试，只有匹配到的会话才会出数，
+  // 所以 Claude run 不会被 Codex/DSH 的会话污染，反之亦然。单条腿抛错不拖累其它腿。
   let scrapeFailed = false;
   const parts: RunTokenUsageSummary[] = [];
-  for (const collector of [collect, collectCodex]) {
+  for (const collector of [collect, collectCodex, collectDsh]) {
     try {
       parts.push(await collector(scrapeInput));
     } catch {
@@ -179,7 +193,8 @@ function buildDriverBilledUsage(
   if (sessions.length === 0) return undefined;
   const contextBySession = readContextSessionsBySessionId(raw);
   // 计费腿的名字由 driver 档案决定：Claude 会话是 claude_session_jsonl，
-  // Codex 是 codex_jsonl。取实际存在的那条，不要写死历史名。
+  // Codex 是 codex_jsonl，DeepSeek Harness 是 dsh_session_jsonl。取实际存在的那条，
+  // 不要写死历史名。
   const legName =
     DRIVER_BILLED_SOURCES.find((name) => merged.by_source[name] !== undefined) ??
     FALLBACK_DRIVER_SOURCE;

@@ -371,6 +371,92 @@ describe('mergeBilledTokenUsage', () => {
 
     expect(result).toEqual({ status: 'unchanged', total_tokens_before: 0, total_tokens_after: 0 });
   });
+
+  it('merges the DeepSeek Harness billed leg and keeps its source name', async () => {
+    const runsRoot = await makeRunsRoot();
+    const summaryPath = await writeSummary(runsRoot, 'run_dsh', PROXY_TOKEN_USAGE);
+    const dsh = vi.fn(async () => ({
+      ...toRunTokenUsageSummary([
+        {
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_creation_input_tokens: 5,
+          cache_read_input_tokens: 50,
+          source: 'dsh_session_jsonl',
+          recorded_at: '2026-12-04T00:00:00.000Z',
+        },
+      ]),
+      by_session: {
+        dsh_session: {
+          session_id: 'dsh_session',
+          input_tokens: 100,
+          output_tokens: 20,
+          cache_creation_input_tokens: 5,
+          cache_read_input_tokens: 50,
+          total_input_tokens: 155,
+          total_tokens: 175,
+          call_count: 1,
+        },
+      },
+    }));
+
+    const result = await mergeBilledTokenUsage(
+      summaryPath,
+      async () => emptyTokenUsageSummary(),
+      async () => emptyTokenUsageSummary(),
+      dsh,
+    );
+
+    expect(dsh).toHaveBeenCalledWith(
+      expect.objectContaining({ worktreePath: '/tmp/worktree', sessionId: 'session_a' }),
+    );
+    expect(result).toMatchObject({
+      status: 'merged',
+      total_tokens_before: 1500,
+      total_tokens_after: 1675,
+    });
+
+    const written = JSON.parse(await readFile(summaryPath, 'utf8')) as {
+      token_usage: {
+        total_tokens: number;
+        sources: string[];
+        by_source: Record<string, { total_tokens: number; call_count: number }>;
+      };
+      driver_billed_usage: Record<string, unknown>;
+    };
+    expect(written.token_usage.total_tokens).toBe(1675);
+    expect(written.token_usage.sources).toEqual(['dsh_session_jsonl', 'proxy']);
+    expect(written.token_usage.by_source.dsh_session_jsonl).toMatchObject({
+      total_tokens: 175,
+      call_count: 1,
+    });
+    // 人读块挑的是 DRIVER_BILLED_SOURCES 里实际存在的那条腿，不该回落到 Claude 的历史名。
+    expect(written.driver_billed_usage).toMatchObject({
+      source: 'dsh_session_jsonl',
+      metric: 'billed_tokens',
+      total_tokens: 175,
+    });
+  });
+
+  it('treats an existing dsh_session_jsonl leg as already merged', async () => {
+    const runsRoot = await makeRunsRoot();
+    const summaryPath = await writeSummary(runsRoot, 'run_dsh_done', {
+      ...PROXY_TOKEN_USAGE,
+      sources: ['proxy', 'dsh_session_jsonl'],
+      by_source: { dsh_session_jsonl: { total_tokens: 175 } },
+    });
+    const dsh = vi.fn(async () => emptyTokenUsageSummary());
+
+    const result = await mergeBilledTokenUsage(
+      summaryPath,
+      async () => emptyTokenUsageSummary(),
+      async () => emptyTokenUsageSummary(),
+      dsh,
+    );
+
+    expect(result.status).toBe('already_merged');
+    expect(dsh).not.toHaveBeenCalled();
+  });
 });
 
 describe('FileRunTerminalOutputWriter driver billed tokens', () => {

@@ -92,6 +92,37 @@ drivers:
     limitations:
       - The agent CLI on this machine is not verified by this repository.
 
+  dsh:
+    agent: dsh
+    description: DeepSeek Harness, through its official ACP profile (`dsh --profile acp`).
+
+    # Optional: declaring credentials makes STARTUP fail-fast when the key is
+    # absent (the same behaviour as every other profile). Omit the block to let
+    # DSH use its own credential store under $DSH_HOME instead.
+    # credentials:
+    #   env:
+    #     - DEEPSEEK_API_KEY
+
+    capabilities:
+      # DSH implements `session/resume` but not `session/load`; the ACP client
+      # picks the method from initialize's advertised capabilities. Keep this
+      # true only with an ACP client that supports resume.
+      supports_session_load: true
+      supports_acp_extension: false
+      supports_tool_events: true
+      supports_permission_events: true
+
+    # DSH's ACP surface carries no billed usage. The scaffold scrapes its
+    # session logs instead, so this leg name must match the collector's source.
+    # `DSH_HOME` belongs in the backend process environment, not in runtime.env:
+    # the collector runs in the backend and cannot see runtime.env.
+    billing:
+      source: dsh_session_jsonl
+
+    limitations:
+      - Billed tokens are scraped from DSH session logs, not reported over ACP.
+      - Requires Node >= 24.9; `dsh` must be on PATH or DSH_CLI_COMMAND must point at it.
+
 # B-side roles -> driver. Council seats are roles too, so one council run can
 # execute four seats through four different drivers.
 roles:
