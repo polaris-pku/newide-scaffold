@@ -220,16 +220,18 @@ describe('per-driver assembly', () => {
       baseEnv: { ANTHROPIC_API_KEY: 'sk-anthropic', OPENAI_API_KEY: 'sk-openai' },
     });
 
-    expect(registry.listDriverIds().sort()).toEqual(['claude', 'codex']);
+    expect(registry.listDriverIds().sort()).toEqual(['claude', 'codex', 'dsh']);
     expect(captured.transports.map((options) => options.env?.ACP_AGENT_ID)).toEqual([
       'claude',
       'codex',
+      'dsh',
     ]);
     // `roles: {reviewer: codex}` 生效
     expect(registry.resolveForRole('reviewer').handle).toBe(registry.get('codex'));
     expect(registry.resolveForRole('proposer').handle).toBe(registry.get('claude'));
     // 计费腿名字随档案走，不是写死的 claude_session_jsonl
     expect(registry.profileOf('codex').billing?.source).toBe('codex_jsonl');
+    expect(registry.profileOf('dsh').billing?.source).toBe('dsh_session_jsonl');
   });
 });
 
