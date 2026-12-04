@@ -75,9 +75,17 @@ import {
 } from './b-memory-delivery-consumers';
 import { FileMaintenanceRunStore } from '../memory';
 import { BMemoryBackendService } from './b-memory-backend-service';
+import { RunJournalLearningEvidenceVerifier } from './learning-evidence-verifier';
 import { createBPublicCapabilities, createLedgerRoleTokenUsage } from './b-public-capabilities';
 import { createAgentCatalogProvider } from './agent-catalog';
 import { createProductionStageExecutors } from './production-stage-executors';
+import { RoleAutonomyEngine } from './role-autonomy-engine';
+import { RoleBudget } from './role-autonomy-budget';
+import { createRoleFinishValidator } from './role-autonomy-finish';
+import { runRoleExecutionLoop } from './role-execution-loop';
+import type { RoleBudgetOverrides } from './role-autonomy-contract';
+import { isRoleAutonomySwitchCombinationValid } from './role-autonomy-contract';
+import type { RoleAutonomySelectionConfig } from './role-autonomy-selection';
 import {
   marketAuctionCompletedPayload,
   marketAuctionStartedPayload,
@@ -314,8 +322,22 @@ export async function createProductionBackendService(
         ? configuredDatabasePath
         : path.resolve(configuredDatabasePath);
     coordinationStore = new SqliteCoordinationStore(databasePath);
-    const sapBridge = new SapTaskBridge({ store: coordinationStore });
-    const aapBridge = new AapMailboxBridge({ store: coordinationStore });
+    // 长阶段（单次 execute_agent 可跑几十分钟）会超过默认 30 分钟的协议 inbox lease；
+    // 阶段结束时 completeInbox 会因 lease 过期而失败。默认保持 30 分钟，部署可用一个
+    // 统一的 env 放宽，并同时作用于 SAP/AAP 两条协议桥。
+    const protocolLeaseMs = readPositiveIntEnv(
+      'NEWIDE_PROTOCOL_LEASE_MS',
+      env.NEWIDE_PROTOCOL_LEASE_MS,
+      30 * 60_000,
+    );
+    const sapBridge = new SapTaskBridge({
+      store: coordinationStore,
+      lease_duration_ms: protocolLeaseMs,
+    });
+    const aapBridge = new AapMailboxBridge({
+      store: coordinationStore,
+      lease_duration_ms: protocolLeaseMs,
+    });
     const mailboxService = new PersistentMailboxService(coordinationStore);
     const participantSessions = new PersistentParticipantSessionRegistry(coordinationStore);
     const protocolCallJournal = new ProtocolCallJournal({
@@ -328,6 +350,10 @@ export async function createProductionBackendService(
     const maintenanceEvidenceStore = new FileBMemoryMaintenanceEvidenceStore(
       path.join(bRuntime.app_state_root ?? path.join(repoRoot, '.newide'), 'b', 'maintenance'),
     );
+    // 离线学习输入的受控证据核验：Buffer v2 只保存引用，消费者回 Journal/evidence 核对
+    // 前缀边界、hash 与检查计数后，才允许把检查当成 host_observed 事实。runner 与消费者
+    // 共用同一个 verifier 实例（同一套 runs root 与同一份实现）。
+    const learningEvidence = new RunJournalLearningEvidenceVerifier({ runs_root: runsRoot });
     memoryMaintenance =
       dependencies.memoryMaintenance ??
       new BMemoryMaintenanceRunner({
@@ -337,6 +363,7 @@ export async function createProductionBackendService(
         llm: memoryLlm,
         evidenceStore: maintenanceEvidenceStore,
         runsRoot,
+        learningEvidence,
         // dependencies.memoryMaintenance 覆盖路径会绕过留档（测试缝，接受）
         callJournal: protocolCallJournal,
         promotion: {
@@ -359,6 +386,7 @@ export async function createProductionBackendService(
       }),
       evidenceStore: maintenanceEvidenceStore,
       llm: memoryLlm,
+      learningEvidence,
       ...readMemoryJobOptions(env),
       logger: (message) => {
         process.stderr.write(`[newide] ${message}\n`);
@@ -396,6 +424,48 @@ export async function createProductionBackendService(
         refresh: (probeOptions) => driverDiscoveryRuntime.service.refresh(probeOptions),
       },
     });
+    // 阶段 2：role 自主循环默认关闭，仅在显式 NEWIDE_ROLE_AUTONOMY=1 时参与选路。
+    // 部署预算覆盖 + 开关是**唯一权威配置对象**：engine 与 stage 选路必须用同一份，
+    // 否则选路会算出默认 freeze_plan，engine 的覆盖被静默绕过（复审 P1 复现 5）。
+    const roleAutonomyConfig = buildRoleAutonomySelectionConfig(env, { wired: true });
+    const agentLlmClient =
+      dependencies.agentLlm ??
+      new ProductionAgentToolCallingClient(
+        createProductionToolCallingClient(productionLlm, env),
+      );
+    const roleAutonomyEngine = new RoleAutonomyEngine({
+      runs_root: runsRoot,
+      llm: agentLlmClient,
+      repository: bCapabilities.repository,
+      buffer_repository: bCapabilities.bufferRepository,
+      ...(bRuntime.embedding ? { embedding: bRuntime.embedding } : {}),
+      driver_for: (roleId, runId) => driverRoutingService.resolveForRunRole(runId, roleId).handle,
+      create_budget: ({ frozen, consumed, journal, clock }) =>
+        new RoleBudget({
+          frozen,
+          consumed,
+          journal,
+          ...(clock ? { clock } : {}),
+        }),
+      create_finish_validator: () => createRoleFinishValidator(),
+      run_loop: runRoleExecutionLoop,
+      // 阶段 3：在线只登记一条 Context Delivery；经验提取/晋升/演化仍在离线维护 worker。
+      // 登记失败由 engine 降级成 diagnostics 事实，不阻塞 Role 执行循环（不在这里 await 学习）。
+      learning_input: {
+        register: async ({ task_id, run_id, role_id, buffer_seq, workspace_path }) => {
+          await bCapabilities.maintenance.scheduleBuffer({
+            task_id,
+            run_id,
+            role_id,
+            buffer_seq,
+            ...(workspace_path !== undefined ? { workspace_path } : {}),
+          });
+        },
+      },
+      ...(roleAutonomyConfig.budget_overrides
+        ? { budget_overrides: roleAutonomyConfig.budget_overrides }
+        : {}),
+    });
     const agentExecutionFacade = new DriverRuntimeAgentExecutionFacade({
       driver,
       // driver 可配置化：role 显式映射优先，否则落 default_driver。未配置任何档案时
@@ -411,11 +481,8 @@ export async function createProductionBackendService(
       // 复用 B 侧那个文本 LLM（与 memoryMaintenance 同一个），失败只是降级不留痕变留痕。
       contextCleaner: dependencies.contextCleaner ?? new LlmContextCleaner(memoryLlm),
       ...(bRuntime.embedding ? { embedding: bRuntime.embedding } : {}),
-      llm:
-        dependencies.agentLlm ??
-        new ProductionAgentToolCallingClient(
-          createProductionToolCallingClient(productionLlm, env),
-        ),
+      llm: agentLlmClient,
+      roleAutonomy: roleAutonomyEngine,
       memoryMaintenance: bCapabilities.maintenance,
       // B1 调用留档与 mailbox.sessionRegistry 无关：journal 用自己持有的注册表引用，
       // ephemeral 会话下注册表为空 → session_id 记 null（规定回退）。
@@ -619,6 +686,7 @@ export async function createProductionBackendService(
         runsRoot,
         councilRoot: path.join(stateRoot, 'council'),
         worktreesRoot: path.join(stateRoot, 'worktrees'),
+        roleAutonomy: roleAutonomyConfig,
       }),
     });
     const mailboxRecovery = mailboxService.replayPendingDeliveries();
@@ -729,6 +797,9 @@ export async function createProductionBackendService(
       // service so the frontend can call it through JSON-RPC (`driver.list` / `driver.probe`),
       // and the same instance the startup probe used (`driver.refresh`)。
       driverProbeService,
+      // 阶段 4 的 `run.getDispatchJournal` / `run.getDispatchEvidence` 读 run 目录里的 Journal
+      // 事实源；必须传同一个 runs root，否则自定义 state root 时会读错目录。
+      runsRoot,
     );
     serviceHolder.service = service;
     await service.recoverMailboxWaits();
@@ -801,6 +872,9 @@ export async function drainMemoryDeliveriesOnce(
         path.join(bRuntime.app_state_root, 'b', 'maintenance'),
       ),
       llm: memoryLlm,
+      learningEvidence: new RunJournalLearningEvidenceVerifier({
+        runs_root: path.join(stateRoot, 'runs'),
+      }),
       ...readMemoryJobOptions(env),
     });
     return await consumers.runOnce(options);
@@ -1255,6 +1329,152 @@ export function readAuctionEnabled(value: string | undefined): boolean {
   if (raw === '0' || raw.toLowerCase() === 'false') return false;
   if (raw === '1' || raw.toLowerCase() === 'true') return true;
   throw new Error(`Invalid NEWIDE_AUCTION_ENABLED: ${value}. Expected 0/1/true/false.`);
+}
+
+/**
+ * NEWIDE_ROLE_AUTONOMY：阶段 2 role 自主循环的显式开关，默认关闭。
+ * 打开后也只对全新 single_agent Run 生效；排除项与已冻结 Run 由选路模块处理。
+ */
+export function readRoleAutonomyEnabled(value: string | undefined): boolean {
+  const raw = value?.trim();
+  if (!raw) return false;
+  if (raw === '0' || raw.toLowerCase() === 'false') return false;
+  if (raw === '1' || raw.toLowerCase() === 'true') return true;
+  throw new Error(`Invalid NEWIDE_ROLE_AUTONOMY: ${value}. Expected 0/1/true/false.`);
+}
+
+/**
+ * NEWIDE_DRIVER_EVIDENCE_ONLY：阶段 3 evidence-only 派工分支，默认关闭。
+ * 只影响 role 自主循环的 driver prompt/converter；legacy/Council 路径不变。
+ */
+export function readDriverEvidenceOnlyEnabled(value: string | undefined): boolean {
+  const raw = value?.trim();
+  if (!raw) return false;
+  if (raw === '0' || raw.toLowerCase() === 'false') return false;
+  if (raw === '1' || raw.toLowerCase() === 'true') return true;
+  throw new Error(`Invalid NEWIDE_DRIVER_EVIDENCE_ONLY: ${value}. Expected 0/1/true/false.`);
+}
+
+/**
+ * NEWIDE_BUFFER_V2：阶段 3 Buffer v2 学习输入写入，默认关闭。
+ * 依赖 evidence-only（v2 的定义就是没有六字段报告），组合非法时启动即拒绝。
+ */
+export function readBufferV2Enabled(value: string | undefined): boolean {
+  const raw = value?.trim();
+  if (!raw) return false;
+  if (raw === '0' || raw.toLowerCase() === 'false') return false;
+  if (raw === '1' || raw.toLowerCase() === 'true') return true;
+  throw new Error(`Invalid NEWIDE_BUFFER_V2: ${value}. Expected 0/1/true/false.`);
+}
+
+/**
+ * NEWIDE_ROLE_PARALLEL_READ_ONLY：阶段 1 同回复只读并发开关，默认关闭。
+ * 只有显式打开、且 `NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES > 1` 时才真正重叠。
+ */
+export function readRoleParallelReadOnlyEnabled(value: string | undefined): boolean {
+  const raw = value?.trim();
+  if (!raw) return false;
+  if (raw === '0' || raw.toLowerCase() === 'false') return false;
+  if (raw === '1' || raw.toLowerCase() === 'true') return true;
+  throw new Error(`Invalid NEWIDE_ROLE_PARALLEL_READ_ONLY: ${value}. Expected 0/1/true/false.`);
+}
+
+/**
+ * NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES：同时运行的安全只读调查上限，默认 1（串行）。
+ * 只接受 1..8 的整数；非法值在启动期拒绝，不在 Run 内静默降级。
+ */
+export function readRoleMaxParallelDispatches(value: string | undefined): number {
+  const raw = value?.trim();
+  if (!raw) return 1;
+  if (!/^\d+$/.test(raw)) {
+    throw new Error(
+      `Invalid NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES: ${raw}. Expected an integer between 1 and 8.`,
+    );
+  }
+  const parsed = Number(raw);
+  if (!Number.isSafeInteger(parsed) || parsed < 1 || parsed > 8) {
+    throw new Error(
+      `Invalid NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES: ${raw}. Expected an integer between 1 and 8.`,
+    );
+  }
+  return parsed;
+}
+
+const ROLE_BUDGET_ENV_KEYS = {
+  max_dispatches: 'NEWIDE_ROLE_MAX_DISPATCHES',
+  max_role_rounds: 'NEWIDE_ROLE_MAX_ROUNDS',
+  role_token_budget: 'NEWIDE_ROLE_TOKEN_BUDGET',
+  wall_clock_seconds: 'NEWIDE_ROLE_WALL_CLOCK_SECONDS',
+  dispatch_timeout_ms: 'NEWIDE_ROLE_DISPATCH_TIMEOUT_MS',
+} as const;
+
+/**
+ * 阶段 2/3 组合根的**唯一选路配置对象**：引擎开关 + 阶段 3 开关 + 部署预算覆盖。
+ * engine 与 stage executor 都只能消费这一份，禁止各自读 env/合并（RD-SEL-03）。
+ *
+ * 非法开关组合在启动期显式抛错：不在同一个 Run 内静默降级，也不让「只开了
+ * EVIDENCE_ONLY/BUFFER_V2 却没开 ROLE_AUTONOMY」看起来像一切正常。
+ */
+export function buildRoleAutonomySelectionConfig(
+  env: Record<string, string | undefined>,
+  options: { wired: boolean },
+): RoleAutonomySelectionConfig {
+  const budgetOverrides = readRoleBudgetOverrides(env);
+  const enabled = readRoleAutonomyEnabled(env.NEWIDE_ROLE_AUTONOMY);
+  const switches = {
+    evidence_only: readDriverEvidenceOnlyEnabled(env.NEWIDE_DRIVER_EVIDENCE_ONLY),
+    buffer_v2: readBufferV2Enabled(env.NEWIDE_BUFFER_V2),
+  };
+  // 阶段 1：只有部署显式声明时才写进配置对象；未声明 = 关闭 + 上限 1（旧行为）。
+  const parallelReadOnly =
+    env.NEWIDE_ROLE_PARALLEL_READ_ONLY !== undefined
+      ? readRoleParallelReadOnlyEnabled(env.NEWIDE_ROLE_PARALLEL_READ_ONLY)
+      : undefined;
+  const maxParallelDispatches =
+    env.NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES !== undefined
+      ? readRoleMaxParallelDispatches(env.NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES)
+      : undefined;
+  if ((switches.evidence_only || switches.buffer_v2) && !enabled) {
+    throw new Error(
+      'NEWIDE_DRIVER_EVIDENCE_ONLY / NEWIDE_BUFFER_V2 require NEWIDE_ROLE_AUTONOMY=1.',
+    );
+  }
+  if (!isRoleAutonomySwitchCombinationValid(switches)) {
+    throw new Error('NEWIDE_BUFFER_V2 requires NEWIDE_DRIVER_EVIDENCE_ONLY=1.');
+  }
+  return {
+    enabled,
+    wired: options.wired,
+    switches,
+    ...(budgetOverrides !== undefined ? { budget_overrides: budgetOverrides } : {}),
+    ...(parallelReadOnly !== undefined ? { parallel_read_only: parallelReadOnly } : {}),
+    ...(maxParallelDispatches !== undefined
+      ? { max_parallel_dispatches: maxParallelDispatches }
+      : {}),
+  };
+}
+
+/**
+ * role-loop 四类预算的部署级上限覆盖：缺省 = 设计初值；出现但非法 → 启动失败，
+ * 可提高或降低新 Run 的宿主上限；任务请求只能收紧，已冻结 Run 不变。
+ */
+export function readRoleBudgetOverrides(
+  env: Record<string, string | undefined>,
+): RoleBudgetOverrides | undefined {
+  const overrides: Record<string, number> = {};
+  for (const [key, envKey] of Object.entries(ROLE_BUDGET_ENV_KEYS)) {
+    const raw = env[envKey]?.trim();
+    if (!raw) continue;
+    if (!/^\d+$/.test(raw)) {
+      throw new Error(`Invalid ${envKey}: ${raw}. Expected a positive integer.`);
+    }
+    const value = Number(raw);
+    if (!Number.isSafeInteger(value) || value <= 0) {
+      throw new Error(`Invalid ${envKey}: ${raw}. Expected a positive integer.`);
+    }
+    overrides[key] = value;
+  }
+  return Object.keys(overrides).length > 0 ? (overrides as RoleBudgetOverrides) : undefined;
 }
 
 /**

@@ -9,6 +9,7 @@ import { PassThrough } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
+  buildRoleAutonomySelectionConfig,
   createProductionBackendService,
   parseDriverEnv,
   ProductionAgentToolCallingClient,
@@ -75,6 +76,103 @@ describe('readTelemetryJsonlEnabled', () => {
 
   it('rejects invalid values', () => {
     expect(() => readTelemetryJsonlEnabled('maybe')).toThrow('NEWIDE_TELEMETRY_JSONL');
+  });
+});
+
+describe('buildRoleAutonomySelectionConfig', () => {
+  it('combines the explicit switch with all five deployment budget overrides', () => {
+    const config = buildRoleAutonomySelectionConfig(
+      {
+        NEWIDE_ROLE_AUTONOMY: '1',
+        NEWIDE_ROLE_MAX_DISPATCHES: '1',
+        NEWIDE_ROLE_MAX_ROUNDS: '2',
+        NEWIDE_ROLE_TOKEN_BUDGET: '300',
+        NEWIDE_ROLE_WALL_CLOCK_SECONDS: '60',
+        NEWIDE_ROLE_DISPATCH_TIMEOUT_MS: '50',
+      },
+      { wired: true },
+    );
+    expect(config).toMatchObject({
+      enabled: true,
+      wired: true,
+      budget_overrides: {
+        max_dispatches: 1,
+        max_role_rounds: 2,
+        role_token_budget: 300,
+        wall_clock_seconds: 60,
+        dispatch_timeout_ms: 50,
+      },
+    });
+  });
+
+  it('defaults to disabled with no overrides; invalid override fails at the composition boundary', () => {
+    expect(buildRoleAutonomySelectionConfig({}, { wired: true })).toEqual({
+      enabled: false,
+      wired: true,
+      switches: { evidence_only: false, buffer_v2: false },
+    });
+    expect(() =>
+      buildRoleAutonomySelectionConfig({ NEWIDE_ROLE_MAX_DISPATCHES: '0' }, { wired: true }),
+    ).toThrow('NEWIDE_ROLE_MAX_DISPATCHES');
+  });
+
+  it('parses stage 1 parallel read-only config and rejects invalid caps at startup', () => {
+    expect(
+      buildRoleAutonomySelectionConfig(
+        {
+          NEWIDE_ROLE_AUTONOMY: '1',
+          NEWIDE_ROLE_PARALLEL_READ_ONLY: '1',
+          NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES: '3',
+        },
+        { wired: true },
+      ),
+    ).toMatchObject({ parallel_read_only: true, max_parallel_dispatches: 3 });
+    // 未声明时保持旧对象形状（字段不出现 = 关闭 + 上限 1）。
+    expect(buildRoleAutonomySelectionConfig({}, { wired: true })).not.toHaveProperty(
+      'parallel_read_only',
+    );
+    for (const invalid of ['0', '9', '2.5', 'many']) {
+      expect(() =>
+        buildRoleAutonomySelectionConfig(
+          { NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES: invalid },
+          { wired: true },
+        ),
+      ).toThrow('NEWIDE_ROLE_MAX_PARALLEL_DISPATCHES');
+    }
+    expect(() =>
+      buildRoleAutonomySelectionConfig(
+        { NEWIDE_ROLE_PARALLEL_READ_ONLY: 'maybe' },
+        { wired: true },
+      ),
+    ).toThrow('NEWIDE_ROLE_PARALLEL_READ_ONLY');
+  });
+
+  it('parses stage 3 switches and rejects illegal combinations at startup', () => {
+    expect(
+      buildRoleAutonomySelectionConfig(
+        {
+          NEWIDE_ROLE_AUTONOMY: '1',
+          NEWIDE_DRIVER_EVIDENCE_ONLY: '1',
+          NEWIDE_BUFFER_V2: '1',
+        },
+        { wired: true },
+      ).switches,
+    ).toEqual({ evidence_only: true, buffer_v2: true });
+    expect(() =>
+      buildRoleAutonomySelectionConfig({ NEWIDE_BUFFER_V2: '1' }, { wired: true }),
+    ).toThrow('require NEWIDE_ROLE_AUTONOMY=1');
+    expect(() =>
+      buildRoleAutonomySelectionConfig(
+        { NEWIDE_ROLE_AUTONOMY: '1', NEWIDE_BUFFER_V2: '1' },
+        { wired: true },
+      ),
+    ).toThrow('NEWIDE_BUFFER_V2 requires NEWIDE_DRIVER_EVIDENCE_ONLY=1');
+    expect(() =>
+      buildRoleAutonomySelectionConfig(
+        { NEWIDE_ROLE_AUTONOMY: '1', NEWIDE_DRIVER_EVIDENCE_ONLY: 'maybe' },
+        { wired: true },
+      ),
+    ).toThrow('NEWIDE_DRIVER_EVIDENCE_ONLY');
   });
 });
 
@@ -711,7 +809,7 @@ import { join } from 'node:path';
           winner_agent_id: 'role_ts_engineer',
         });
       }
-      const externalSnapshot = service.getRunSnapshot(created.run_id);
+      const externalSnapshot = await service.getRunSnapshot(created.run_id);
       expect(externalSnapshot.delivery_report).toMatchObject({
         outcome: 'completed_response',
         response: 'Fake ACP completed the request.',
@@ -767,7 +865,7 @@ import { join } from 'node:path';
       ).toBe(true);
       unsubscribe();
       expect(councilSnapshot.status).toBe('completed');
-      const externalCouncilSnapshot = service.getRunSnapshot(councilCreated.run_id);
+      const externalCouncilSnapshot = await service.getRunSnapshot(councilCreated.run_id);
       expect(externalCouncilSnapshot.council).toMatchObject({
         phase: 'completed',
         subject: 'Exercise production council composition.',
@@ -882,7 +980,7 @@ import { join } from 'node:path';
       // 审者交付不出 reviews.json 就等于这次没有评审。议会不再降级出一个没被评审过的
       // 结果（旧行为会伪造 needs_revision 并照常完成），而是让这次 run 直接失败，
       // 并把原因写进终止错误里。
-      const failedRunSnapshot = service.getRunSnapshot(failedCouncilCreated.run_id);
+      const failedRunSnapshot = await service.getRunSnapshot(failedCouncilCreated.run_id);
       expect(failedRunSnapshot.status).toBe('failed');
       expect(failedRunSnapshot.errors.map((error) => error.message).join('\n')).toContain(
         'produced no reviews.json at the workspace root',
